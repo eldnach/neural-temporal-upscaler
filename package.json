@@ -1,0 +1,11 @@
+{
+  "name": "com.eldnach.neural-upscaler",
+  "version": "0.1.0",
+  "displayName": "Neural Upscaler",
+  "description": "Neural temporal upscaler for Unity, integrated with the IUpscaler interface. Small LR U-Net + HR conv with a temporal accumulator. Supports 2x and 4x upscaling. Works with any render pipeline.",
+  "unity": "6000.7",
+  "dependencies": {
+    "com.unity.render-pipelines.universal": "17.7.0"
+  },
+  "author": { "name": "eldnach" }
+}

@@ -1,0 +1,27 @@
+{
+    "name": "Eldnach.NeuralUpscaler.Editor",
+    "rootNamespace": "NeuralUpscaling",
+    "references": [
+        "Eldnach.NeuralUpscaler",
+        "Unity.RenderPipelines.Core.Runtime",
+        "Unity.RenderPipelines.Core.Editor",
+        "Unity.RenderPipelines.Universal.Runtime"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [
+        {
+            "name": "com.unity.render-pipelines.universal",
+            "expression": "17.7.0",
+            "define": "ENABLE_UPSCALER_FRAMEWORK"
+        }
+    ],
+    "noEngineReferences": false
+}
