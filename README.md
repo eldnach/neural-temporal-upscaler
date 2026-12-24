@@ -8,9 +8,13 @@ The model extracts latent features from color and depth using a low-res U-Net. T
 
 ![Animated cat: native vs STP vs neural](Documentation~/images/cats_native_stp_neural.gif)
 
-This network outputs a temporally stable image, avoiding the ghosting and smearing artifacts common with temporal anti-aliasing upscalers like Unity's STP. It also shimmers considerably less than STP:
+This network outputs a temporally stable image, avoiding the ghosting and smearing artifacts common with temporal anti-aliasing upscalers like Unity's STP:
 
 ![Cat and lucky cat: native vs STP vs neural](Documentation~/images/cats_native_stp_neural.png)
+
+Shimmering artifacts are also reduced compared to STP:
+
+![Shimmering: native vs STP vs neural](Documentation~/images/shimmer_stp_vs_neural.gif)
 
 The temporal accumulator has two blend modes: Average and Gaussian. See [Setup](#setup) for more info.
 
