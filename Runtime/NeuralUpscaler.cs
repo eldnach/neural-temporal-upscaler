@@ -15,24 +15,27 @@ namespace NeuralUpscaling.Inference
 #if UNITY_EDITOR
     [InitializeOnLoad]
 #endif
+    [UnityEngine.Scripting.Preserve]
     static class RegisterNeuralUpscaler
     {
 #if UNITY_EDITOR
         static RegisterNeuralUpscaler() =>
             UpscalerRegistry.Register<NeuralUpscaler, NeuralUpscalerOptions>(NeuralUpscaler.UPSCALER_ID, NeuralUpscaler.UPSCALER_NAME);
 #endif
-        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
+        // Register before anything can create the render pipeline (e.g. a startup quality switch), or URP falls back to another upscaler.
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         static void Init() =>
             UpscalerRegistry.Register<NeuralUpscaler, NeuralUpscalerOptions>(NeuralUpscaler.UPSCALER_ID, NeuralUpscaler.UPSCALER_NAME);
     }
 
+    [UnityEngine.Scripting.Preserve]
     public class NeuralUpscaler : AbstractUpscaler
     {
         public const string UPSCALER_ID   = "eldnach.neural-upscaler";
         public const string UPSCALER_NAME = "Neural Upscaler (IUpscaler)";
 
         NeuralUpscalerOptions _o;
-        public NeuralUpscaler() { }
+        [UnityEngine.Scripting.Preserve] public NeuralUpscaler() { }
 
         public override string upscalerId => UPSCALER_ID;
         public override string name => UPSCALER_NAME;
@@ -83,6 +86,19 @@ namespace NeuralUpscaling.Inference
         ComputeBuffer _weightsHRh;
         ComputeBuffer _L2h, _Hist3;
         ComputeBuffer _uIn0, _uE0, _uD0, _uE1, _uD1, _uBN, _uU1, _uDe1, _uU0;
+
+        // Fast U-Net path (HID 8, 4 LR inputs): one weight constant buffer per layer.
+        const int UNetWeightVec4 = 146;
+        bool _fastUNet;
+        int _kEncodeLR = -1, _kConv8, _kConv8Pool, _kConv8Up;
+        ComputeBuffer _cwE0, _cwE1, _cwB, _cwD1, _cwD0;
+
+        // Kernels from NeuralUpscale.compute: 16×16 HR tiles, HR conv weights in a constant buffer.
+        const int HRWeightVec4 = 180;
+        const int FastTile = 16;
+        bool _fastKernels;
+        int _kFusedHRGuide = -1;
+        ComputeBuffer _cwHR;
         RTHandle _histA, _histB;
         int _fullW, _fullH, _lrW, _lrH, _frame;
         bool _havePrev;
@@ -104,6 +120,16 @@ namespace NeuralUpscaling.Inference
             _kUNetUpAdd = _o.compute.FindKernel("UNetUpAdd");
             _kFusedHR   = _o.compute.FindKernel("FusedUpsampleHRConvBlend");
             _kSharpen   = _o.compute.FindKernel("SharpenPresent");
+            bool hasFastKernels = _o.compute.HasKernel("UNetEncodeLR");
+            _fastKernels = hasFastKernels;
+            if (hasFastKernels)
+            {
+                _kFusedHRGuide = _o.compute.FindKernel("FusedUpsampleHRConvBlendGuide");
+                _kEncodeLR   = _o.compute.FindKernel("UNetEncodeLR");
+                _kConv8      = _o.compute.FindKernel("UNetConv8");
+                _kConv8Pool  = _o.compute.FindKernel("UNetConv8Pool");
+                _kConv8Up    = _o.compute.FindKernel("UNetConv8Up");
+            }
 
             _HID = _o.hidden;
             byte[] bytes = _o.weights.data;
@@ -132,6 +158,16 @@ namespace NeuralUpscaling.Inference
             _weights = new ComputeBuffer(_wCount, sizeof(float));
             _weights.SetData(f);
             _sharpenGain = f[_wCount - 1];
+
+            _fastUNet = hasFastKernels && _HID == 8 && LR_IN == 4;
+            if (_fastUNet)
+            {
+                _cwE0 = LayerWeights(f, _owE0, LR_IN);
+                _cwE1 = LayerWeights(f, _owE1, _HID);
+                _cwB  = LayerWeights(f, _owB,  _HID);
+                _cwD1 = LayerWeights(f, _owD1, _HID);
+                _cwD0 = LayerWeights(f, _owD0, _HID);
+            }
 
             _jfX = new float[OUTC]; _jfY = new float[OUTC]; _hbias = new float[OUTC];
             int jb = _HID + 3;
@@ -163,7 +199,36 @@ namespace NeuralUpscaling.Inference
                 hr16 [r * 4 + 2] = Mathf.FloatToHalf(hr4[r].z);  hr16 [r * 4 + 3] = Mathf.FloatToHalf(hr4[r].w);
             }
             _weightsHRh  = new ComputeBuffer(hrTaps, sizeof(ushort) * 4); _weightsHRh.SetData(hr16);
+            if (_fastKernels)
+            {
+                var hrPadded = new Vector4[HRWeightVec4];
+                Array.Copy(hr4, hrPadded, Mathf.Min(hrTaps, HRWeightVec4));
+                _cwHR = new ComputeBuffer(HRWeightVec4, sizeof(float) * 4, ComputeBufferType.Constant);
+                _cwHR.SetData(hrPadded);
+            }
             _setup = true;
+        }
+
+        // One conv layer for the shader's constant buffer: weights reordered from [outC][inC][tap]
+        // to [inC][tap][outC] (so each tap is two float4), then the biases, padded to the buffer size.
+        ComputeBuffer LayerWeights(float[] f, int offset, int inC)
+        {
+            var layer = new float[UNetWeightVec4 * 4];
+            for (int oc = 0; oc < _HID; oc++)
+                for (int ic = 0; ic < inC; ic++)
+                    for (int tap = 0; tap < 9; tap++)
+                        layer[(ic * 9 + tap) * _HID + oc] = f[offset + (oc * inC + ic) * 9 + tap];
+            int biases = _HID * inC * 9;
+            Array.Copy(f, offset + biases, layer, biases, _HID);
+            var buffer = new ComputeBuffer(UNetWeightVec4, sizeof(float) * 4, ComputeBufferType.Constant);
+            buffer.SetData(layer);
+            return buffer;
+        }
+
+        void ReleaseLayerWeights()
+        {
+            _cwE0?.Release(); _cwE1?.Release(); _cwB?.Release(); _cwD1?.Release(); _cwD0?.Release(); _cwHR?.Release();
+            _cwE0 = _cwE1 = _cwB = _cwD1 = _cwD0 = _cwHR = null;
         }
 
         int ParamCount(NeuralUpscalerOptions.GBufferMode m)
@@ -181,15 +246,15 @@ namespace NeuralUpscaling.Inference
             int pxHR = w * h, pxLR = _lrW * _lrH;
             int lw2 = _lrW / 2, lh2 = _lrH / 2, lw4 = _lrW / 4, lh4 = _lrH / 4;
             int pxLR2 = lw2 * lh2, pxLR4 = lw4 * lh4;
-            _uIn0 = new ComputeBuffer(LR_IN * pxLR,  sizeof(float));
+            if (!_fastUNet) _uIn0 = new ComputeBuffer(LR_IN * pxLR,  sizeof(float));
             _uE0  = new ComputeBuffer(_HID  * pxLR,  sizeof(float));
             _uD0  = new ComputeBuffer(_HID  * pxLR2, sizeof(float));
             _uE1  = new ComputeBuffer(_HID  * pxLR2, sizeof(float));
             _uD1  = new ComputeBuffer(_HID  * pxLR4, sizeof(float));
             _uBN  = new ComputeBuffer(_HID  * pxLR4, sizeof(float));
-            _uU1  = new ComputeBuffer(_HID  * pxLR2, sizeof(float));
+            if (!_fastUNet) _uU1 = new ComputeBuffer(_HID  * pxLR2, sizeof(float));
             _uDe1 = new ComputeBuffer(_HID  * pxLR2, sizeof(float));
-            _uU0  = new ComputeBuffer(_HID  * pxLR,  sizeof(float));
+            if (!_fastUNet) _uU0 = new ComputeBuffer(_HID  * pxLR,  sizeof(float));
             _L2h    = new ComputeBuffer(_HID * pxLR, sizeof(float));
             _Hist3  = new ComputeBuffer(5    * pxHR, sizeof(float));
             _histA = RTHandles.Alloc(w, h, colorFormat: GraphicsFormat.R16G16B16A16_SFloat, enableRandomWrite: true,
@@ -229,6 +294,7 @@ namespace NeuralUpscaling.Inference
                 if (opts != null) { _wRef = opts.weights; _gbRef = opts.gbufferMode; _hidRef = opts.hidden; }
                 _o = opts; _setup = false;
                 _weights?.Release(); _weightsHR?.Release(); _weightsHRh?.Release();
+                ReleaseLayerWeights();
                 _weights = _weightsHR = _weightsHRh = null;
                 Release(); _fullW = _fullH = 0;
             }
@@ -363,6 +429,11 @@ namespace NeuralUpscaling.Inference
             }
             int lgx = (_lrW + 7) / 8, lgy = (_lrH + 7) / 8;
             int hgx = (_fullW + 7) / 8, hgy = (_fullH + 7) / 8;
+            int hrTile = _fastKernels ? FastTile : 8;
+            int tgx = (_fullW + hrTile - 1) / hrTile, tgy = (_fullH + hrTile - 1) / hrTile;
+            bool hrGuideMode = _gbMode == NeuralUpscalerOptions.GBufferMode.HRGuide;
+            int kHR = (_fastKernels && hrGuideMode) ? _kFusedHRGuide : _kFusedHR;
+            cmd.SetComputeIntParam(cs, "_srcW", _lrW); cmd.SetComputeIntParam(cs, "_srcH", _lrH);
 
             cmd.SetComputeIntParam(cs, "_hasHistory", hasHistory ? 1 : 0);
             cmd.SetComputeIntParam(cs, "_doTonemap", 0);
@@ -428,31 +499,63 @@ namespace NeuralUpscaling.Inference
                 cmd.DispatchCompute(cs, _kUNetUpAdd, (outW + 7) / 8, (outH + 7) / 8, 1);
             }
 
-            SetRes(cmd, cs, _lrW, _lrH);
             cmd.SetComputeVectorParam(cs, "_ZBufferParams", zbuf);
-            cmd.SetComputeTextureParam(cs, _kUNetLoad, "_LRColor", lr);
-            cmd.SetComputeTextureParam(cs, _kUNetLoad, "_Depth", depth != null ? depth : lr);
-            bool lrGbufMode = _gbMode == NeuralUpscalerOptions.GBufferMode.LRLatent;
-            cmd.SetComputeIntParam(cs, "_lrGbuf", lrGbufMode ? 1 : 0);
-            cmd.SetComputeIntParam(cs, "_lrGbufValid", lrGb0 != null && lrGb2 != null ? 1 : 0);
-            cmd.SetComputeTextureParam(cs, _kUNetLoad, "_LRGBuffer0", lrGb0 != null ? lrGb0 : lr);
-            cmd.SetComputeTextureParam(cs, _kUNetLoad, "_LRGBuffer2", lrGb2 != null ? lrGb2 : lr);
-            cmd.SetComputeTextureParam(cs, _kFusedHR, "_LRGBuffer0", lrGb0 != null ? lrGb0 : lr);
-            cmd.SetComputeTextureParam(cs, _kFusedHR, "_LRGBuffer2", lrGb2 != null ? lrGb2 : lr);
-            cmd.SetComputeTextureParam(cs, _kFusedHR, "_Depth", depth != null ? depth : lr);
-            cmd.SetComputeVectorParam(cs, "_ZBufferParams", zbuf);
-            cmd.SetComputeBufferParam(cs, _kUNetLoad, "_COut", _uIn0);
-            cmd.DispatchCompute(cs, _kUNetLoad, lgx, lgy, 1);
+            cmd.SetComputeTextureParam(cs, kHR, "_LRGBuffer0", lrGb0 != null ? lrGb0 : lr);
+            cmd.SetComputeTextureParam(cs, kHR, "_LRGBuffer2", lrGb2 != null ? lrGb2 : lr);
+            cmd.SetComputeTextureParam(cs, kHR, "_Depth", depth != null ? depth : lr);
 
-            Conv (_uIn0, _uE0, LR_IN, _HID, _owE0, _obE0, _lrW, _lrH);
-            Pool (_uE0,  _uD0,             _lrW, _lrH, lw2, lh2);
-            Conv (_uD0,  _uE1, _HID, _HID, _owE1, _obE1, lw2,  lh2 );
-            Pool (_uE1,  _uD1,             lw2,  lh2,  lw4, lh4);
-            Conv (_uD1,  _uBN, _HID, _HID, _owB,  _obB,  lw4,  lh4 );
-            UpAdd(_uBN,  _uE1, _uU1,       lw4,  lh4,  lw2, lh2);
-            Conv (_uU1,  _uDe1,_HID, _HID, _owD1, _obD1, lw2,  lh2 );
-            UpAdd(_uDe1, _uE0, _uU0,       lw2,  lh2,  _lrW, _lrH);
-            Conv (_uU0,  _L2h, _HID, _HID, _owD0, _obD0, _lrW, _lrH);
+            if (_fastUNet)
+            {
+                void LayerConv(int kernel, ComputeBuffer layerWeights, ComputeBuffer cin, ComputeBuffer skip, ComputeBuffer cout, ComputeBuffer pooled, int w, int h)
+                {
+                    SetRes(cmd, cs, w, h);
+                    cmd.SetComputeConstantBufferParam(cs, "UNetConvWeights", layerWeights, 0, layerWeights.count * layerWeights.stride);
+                    if (cin    != null) cmd.SetComputeBufferParam(cs, kernel, "_CIn", cin);
+                    if (skip   != null) cmd.SetComputeBufferParam(cs, kernel, "_CSkip", skip);
+                    if (pooled != null) cmd.SetComputeBufferParam(cs, kernel, "_POut", pooled);
+                    cmd.SetComputeBufferParam(cs, kernel, "_COut", cout);
+                    cmd.DispatchCompute(cs, kernel, (w + FastTile - 1) / FastTile, (h + FastTile - 1) / FastTile, 1);
+                }
+                void SetUpsampleSource(int w, int h)
+                {
+                    cmd.SetComputeIntParam(cs, "_inW", w); cmd.SetComputeIntParam(cs, "_inH", h);
+                }
+
+                cmd.SetComputeTextureParam(cs, _kEncodeLR, "_LRColor", lr);
+                cmd.SetComputeTextureParam(cs, _kEncodeLR, "_Depth", depth != null ? depth : lr);
+                LayerConv(_kEncodeLR,   _cwE0, null,  null, _uE0,  _uD0, _lrW, _lrH);
+                LayerConv(_kConv8Pool,  _cwE1, _uD0,  null, _uE1,  _uD1, lw2,  lh2);
+                LayerConv(_kConv8,      _cwB,  _uD1,  null, _uBN,  null, lw4,  lh4);
+                SetUpsampleSource(lw4, lh4);
+                LayerConv(_kConv8Up,    _cwD1, _uBN,  _uE1, _uDe1, null, lw2,  lh2);
+                SetUpsampleSource(lw2, lh2);
+                LayerConv(_kConv8Up,    _cwD0, _uDe1, _uE0, _L2h,  null, _lrW, _lrH);
+            }
+            else
+            {
+                SetRes(cmd, cs, _lrW, _lrH);
+                cmd.SetComputeVectorParam(cs, "_ZBufferParams", zbuf);
+                cmd.SetComputeTextureParam(cs, _kUNetLoad, "_LRColor", lr);
+                cmd.SetComputeTextureParam(cs, _kUNetLoad, "_Depth", depth != null ? depth : lr);
+                bool lrGbufMode = _gbMode == NeuralUpscalerOptions.GBufferMode.LRLatent;
+                cmd.SetComputeIntParam(cs, "_lrGbuf", lrGbufMode ? 1 : 0);
+                cmd.SetComputeIntParam(cs, "_lrGbufValid", lrGb0 != null && lrGb2 != null ? 1 : 0);
+                cmd.SetComputeTextureParam(cs, _kUNetLoad, "_LRGBuffer0", lrGb0 != null ? lrGb0 : lr);
+                cmd.SetComputeTextureParam(cs, _kUNetLoad, "_LRGBuffer2", lrGb2 != null ? lrGb2 : lr);
+                cmd.SetComputeVectorParam(cs, "_ZBufferParams", zbuf);
+                cmd.SetComputeBufferParam(cs, _kUNetLoad, "_COut", _uIn0);
+                cmd.DispatchCompute(cs, _kUNetLoad, lgx, lgy, 1);
+
+                Conv (_uIn0, _uE0, LR_IN, _HID, _owE0, _obE0, _lrW, _lrH);
+                Pool (_uE0,  _uD0,             _lrW, _lrH, lw2, lh2);
+                Conv (_uD0,  _uE1, _HID, _HID, _owE1, _obE1, lw2,  lh2 );
+                Pool (_uE1,  _uD1,             lw2,  lh2,  lw4, lh4);
+                Conv (_uD1,  _uBN, _HID, _HID, _owB,  _obB,  lw4,  lh4 );
+                UpAdd(_uBN,  _uE1, _uU1,       lw4,  lh4,  lw2, lh2);
+                Conv (_uU1,  _uDe1,_HID, _HID, _owD1, _obD1, lw2,  lh2 );
+                UpAdd(_uDe1, _uE0, _uU0,       lw2,  lh2,  _lrW, _lrH);
+                Conv (_uU0,  _L2h, _HID, _HID, _owD0, _obD0, _lrW, _lrH);
+            }
 
             SetRes(cmd, cs, _fullW, _fullH);
             cmd.SetComputeIntParam(cs, "_histBase", 0);
@@ -460,31 +563,31 @@ namespace NeuralUpscaling.Inference
             if (motion != null) cmd.SetComputeTextureParam(cs, _kWarp, "_Motion", motion);
             cmd.SetComputeTextureParam(cs, _kWarp, "_LRColor", lr);
             cmd.SetComputeBufferParam(cs, _kWarp, "_Out", _Hist3);
-            cmd.DispatchCompute(cs, _kWarp, hgx, hgy, 1);
+            cmd.DispatchCompute(cs, _kWarp, tgx, tgy, 1);
 
             cmd.SetComputeIntParam(cs, "_srcW", _lrW); cmd.SetComputeIntParam(cs, "_srcH", _lrH);
-            cmd.SetComputeBufferParam(cs, _kFusedHR, "_Weights", _weights);
-            cmd.SetComputeBufferParam(cs, _kFusedHR, "_WeightsHR", _weightsHR);
-            cmd.SetComputeBufferParam(cs, _kFusedHR, "_WeightsHRh", _weightsHRh);
-            cmd.SetComputeBufferParam(cs, _kFusedHR, "_L2", _L2h);
-            cmd.SetComputeBufferParam(cs, _kFusedHR, "_Hist3", _Hist3);
-            cmd.SetComputeTextureParam(cs, _kFusedHR, "_LRColor", lr);
-            if (motion != null) cmd.SetComputeTextureParam(cs, _kFusedHR, "_Motion", motion);
-            bool hrGuideMode = _gbMode == NeuralUpscalerOptions.GBufferMode.HRGuide;
+            cmd.SetComputeBufferParam(cs, kHR, "_Weights", _weights);
+            cmd.SetComputeBufferParam(cs, kHR, "_WeightsHR", _weightsHR);
+            cmd.SetComputeBufferParam(cs, kHR, "_WeightsHRh", _weightsHRh);
+            cmd.SetComputeBufferParam(cs, kHR, "_L2", _L2h);
+            cmd.SetComputeBufferParam(cs, kHR, "_Hist3", _Hist3);
+            cmd.SetComputeTextureParam(cs, kHR, "_LRColor", lr);
+            if (motion != null) cmd.SetComputeTextureParam(cs, kHR, "_Motion", motion);
             cmd.SetComputeIntParam(cs, "_hrGuide", hrGuideMode ? 1 : 0);
             bool haveGbuf = NeuralHRGuide.Normal != null && NeuralHRGuide.Albedo != null && NeuralHRGuide.Depth != null;
-            cmd.SetComputeTextureParam(cs, _kFusedHR, "_HRNormal", haveGbuf ? NeuralHRGuide.Normal : lr);
-            cmd.SetComputeTextureParam(cs, _kFusedHR, "_HRAlbedo", haveGbuf ? NeuralHRGuide.Albedo : lr);
-            cmd.SetComputeTextureParam(cs, _kFusedHR, "_HRDepth",  haveGbuf ? NeuralHRGuide.Depth  : (depth != null ? depth : lr));
+            cmd.SetComputeTextureParam(cs, kHR, "_HRNormal", haveGbuf ? NeuralHRGuide.Normal : lr);
+            cmd.SetComputeTextureParam(cs, kHR, "_HRAlbedo", haveGbuf ? NeuralHRGuide.Albedo : lr);
+            cmd.SetComputeTextureParam(cs, kHR, "_HRDepth",  haveGbuf ? NeuralHRGuide.Depth  : (depth != null ? depth : lr));
             if (hrGuideMode && !haveGbuf && _warnGbufOnce) { Debug.LogWarning("[NeuralUpscaler] HR G-buffer guide textures not available — add the Neural HR Guide renderer feature. Output will be wrong (model trained WITH the guide)."); _warnGbufOnce = false; }
             cmd.SetComputeVectorParam(cs, "_EffBias", new Vector4(
                 _hbias[0] + jx * _jfX[0] + jy * _jfY[0],
                 _hbias[1] + jx * _jfX[1] + jy * _jfY[1],
                 _hbias[2] + jx * _jfX[2] + jy * _jfY[2],
                 _hbias[3] + jx * _jfX[3] + jy * _jfY[3]));
-            cmd.SetComputeTextureParam(cs, _kFusedHR, "_OutTex", write);
-            cmd.SetComputeTextureParam(cs, _kFusedHR, "_PresentTex", output);
-            cmd.DispatchCompute(cs, _kFusedHR, hgx, hgy, 1);
+            cmd.SetComputeTextureParam(cs, kHR, "_OutTex", write);
+            cmd.SetComputeTextureParam(cs, kHR, "_PresentTex", output);
+            if (_cwHR != null) cmd.SetComputeConstantBufferParam(cs, "HRConvWeights", _cwHR, 0, _cwHR.count * _cwHR.stride);
+            cmd.DispatchCompute(cs, kHR, tgx, tgy, 1);
 
             if (_kSharpen >= 0 && _o.spatialSharpenEnabled && _o.spatialSharpenAmount > 0f)
             {

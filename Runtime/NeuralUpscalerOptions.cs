@@ -5,7 +5,7 @@ using UnityEngine.Rendering;
 
 namespace NeuralUpscaling.Inference
 {
-    [Serializable]
+    [Serializable, UnityEngine.Scripting.Preserve]
     public class NeuralUpscalerOptions : UpscalerOptions
     {
         public enum BlendMode { Gaussian, Average }

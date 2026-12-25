@@ -4,7 +4,12 @@
 #pragma kernel UNetUpAdd
 #pragma kernel WarpHistoryHR
 #pragma kernel FusedUpsampleHRConvBlend
+#pragma kernel FusedUpsampleHRConvBlendGuide
 #pragma kernel SharpenPresent
+#pragma kernel UNetEncodeLR
+#pragma kernel UNetConv8
+#pragma kernel UNetConv8Pool
+#pragma kernel UNetConv8Up
 #pragma use_dxc
 #pragma multi_compile _ UNITY_DEVICE_SUPPORTS_NATIVE_16BIT
 
@@ -24,6 +29,10 @@ RWStructuredBuffer<float> _CIn;
 RWStructuredBuffer<float> _CSkip;
 RWStructuredBuffer<float> _PIn;
 RWStructuredBuffer<float> _COut;
+RWStructuredBuffer<float> _POut;
+
+// One U-Net layer: weights [inC][3×3 tap][8 outputs] (two float4 per tap) followed by 8 biases.
+cbuffer UNetConvWeights { float4 _convW[146]; };
 
 Texture2D<float4>   _LRColor;
 Texture2D<float>    _Depth;
@@ -103,41 +112,6 @@ float sharpenContrastGate(float3 dPercept) {
     return smoothstep(SHARPEN_GATE_LO, SHARPEN_GATE_HI, c);
 }
 
-float3 clampToLR(float3 c, float2 uv, float gamma)
-{
-    float2 texel = 1.0 / float2(_W, _H);
-    float2 dj    = float2(_jitX / float(_srcW), _jitY / float(_srcH));
-    float3 m1 = float3(0,0,0), m2 = float3(0,0,0);
-    [unroll] for (int dy = -1; dy <= 1; ++dy)
-        [unroll] for (int dx = -1; dx <= 1; ++dx)
-        {
-            float3 s = rgb2ycocgTM(_LRColor.SampleLevel(sampler_linear_clamp, uv + dj + float2(dx, dy) * texel, 0).rgb);
-            m1 += s; m2 += s * s;
-        }
-    m1 /= 9.0; m2 /= 9.0;
-    float3 sd = sqrt(max(m2 - m1 * m1, 0.0));
-    return clamp(c, m1 - gamma * sd, m1 + gamma * sd);
-}
-float3 clampHistoryToLR(float3 h, float2 uv) { return clampToLR(h, uv, _historyClamp); }
-
-float rejectFromLR(float3 h, float2 uv, float gamma)
-{
-    float2 texel = 1.0 / float2(_W, _H);
-    float2 dj    = float2(_jitX / float(_srcW), _jitY / float(_srcH));
-    float3 m1 = float3(0,0,0), m2 = float3(0,0,0);
-    [unroll] for (int dy = -1; dy <= 1; ++dy)
-        [unroll] for (int dx = -1; dx <= 1; ++dx)
-        {
-            float3 s = rgb2ycocgTM(_LRColor.SampleLevel(sampler_linear_clamp, uv + dj + float2(dx, dy) * texel, 0).rgb);
-            m1 += s; m2 += s * s;
-        }
-    m1 /= 9.0; m2 /= 9.0;
-    float3 sd  = sqrt(max(m2 - m1 * m1, 0.0));
-    float3 ext = gamma * sd + max(_rejectFloor, 1e-4);
-    float3 over = max(abs(h - m1) - ext, 0.0) / ext;
-    return saturate(max(over.x, max(over.y, over.z)));
-}
-
 uint _historyBicubic;
 float3 SampleHistoryCatmullRom(float2 uv)
 {
@@ -162,52 +136,7 @@ float3 SampleHistoryCatmullRom(float2 uv)
     return r;
 }
 
-[numthreads(GX, GY, 1)]
-void WarpHistoryHR(uint3 id : SV_DispatchThreadID)
-{
-    if (id.x >= _W || id.y >= _H) return;
-    float3 h = float3(0, 0, 0);
-    float blur = 0.0;
-    float Ncount = 0.0;
-    if (_hasHistory != 0)
-    {
-        float2 uv = (float2(id.xy) + 0.5) / float2(_W, _H);
-        float2 mv = _Motion.SampleLevel(sampler_linear_clamp, uv, 0).rg;
-        if (_mvFlipY != 0) mv.y = -mv.y;
-        float2 uvPrev = uv - _mvScale * mv;
-        float4 hist4 = _History.SampleLevel(sampler_linear_clamp, uvPrev, 0);
-        h = (_historyBicubic != 0u) ? max(SampleHistoryCatmullRom(uvPrev), 0.0) : hist4.rgb;
-        bool offscreen = (uvPrev.x < 0.0 || uvPrev.x > 1.0 || uvPrev.y < 0.0 || uvPrev.y > 1.0);
-
-        if (_taaMode == 2u)
-        {
-            float reject = offscreen ? 1.0 : rejectFromLR(h, uv, _rejectGamma);
-            Ncount = min((1.0 - reject) * (hist4.a + 1.0), _Nmax);
-        }
-        else if (_taaMode == 3u)
-        {
-            float reject = offscreen ? 1.0 : rejectFromLR(h, uv, _rejectGamma);
-            Ncount = (1.0 - reject) * hist4.a;
-        }
-
-        if (_historyClamp > 0.0)
-        {
-            float g = _historyClamp;
-            if (_historyClampMoving > 0.0)
-            {
-                float mpx = length(_mvScale * mv * float2(_W, _H));
-                g = lerp(_historyClamp, _historyClampMoving, saturate(mpx / max(_clampMotionPx, 1e-3)));
-            }
-            h = clampToLR(h, uv, g);
-        }
-
-    }
-    _Out[planar(_histBase + 0, id.x, id.y)] = h.r;
-    _Out[planar(_histBase + 1, id.x, id.y)] = h.g;
-    _Out[planar(_histBase + 2, id.x, id.y)] = h.b;
-    _Out[planar(_histBase + 3, id.x, id.y)] = blur;
-    _Out[planar(_histBase + 4, id.x, id.y)] = Ncount;
-}
+// ---- Legacy U-Net path (LR G-buffer models) ---------------------------------------
 
 [numthreads(GX, GY, 1)]
 void UNetLoadInput(uint3 id : SV_DispatchThreadID)
@@ -283,146 +212,341 @@ void UNetUpAdd(uint3 id : SV_DispatchThreadID)
                                        + _CSkip[(c*_H + id.y)*_W + id.x];
 }
 
-#define HRF_TILE 8
-#define HRF_FEAT (HRF_TILE + 2)
-#define HRF_LR   (HRF_TILE/2 + 4)
+// ---- History warp --------------------------------------------------------------
+// 16×16 HR pixels per group. The tonemapped LR colour at every HR pixel of the tile
+// (+1px border) is computed once into threadgroup memory; the history rejection and
+// the history clamp both use the same 3×3 mean / standard deviation from it.
+
+#define HR_TILE  16
+#define HR_FEAT  (HR_TILE + 2)
+#define HR_FEAT2 (HR_FEAT * HR_FEAT)
+#define HR_NT    (HR_TILE * HR_TILE)
+
+groupshared float sWarpTM[HR_FEAT2 * 3];  // float: the clamp statistics are precision-sensitive
+
+// Tonemapped YCoCg of the LR frame at HR pixel (hx, hy), the same sample position the clamps used.
+float3 LRAtHR(int hx, int hy)
+{
+    float2 uv = (float2(hx, hy) + 0.5) / float2(_W, _H) + float2(_jitX / float(_srcW), _jitY / float(_srcH));
+    return rgb2ycocgTM(_LRColor.SampleLevel(sampler_linear_clamp, uv, 0).rgb);
+}
+
+[numthreads(HR_TILE, HR_TILE, 1)]
+void WarpHistoryHR(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 grp : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    bool needStats = _hasHistory != 0 && (_taaMode >= 2u || _historyClamp > 0.0);
+    if (needStats)
+    {
+        int baseX = int(grp.x) * HR_TILE - 1, baseY = int(grp.y) * HR_TILE - 1;
+        for (uint i = lane; i < uint(HR_FEAT2); i += HR_NT)
+        {
+            int hx = clampi(baseX + int(i % HR_FEAT), 0, int(_W) - 1);
+            int hy = clampi(baseY + int(i / HR_FEAT), 0, int(_H) - 1);
+            float3 s = LRAtHR(hx, hy);
+            sWarpTM[0 * HR_FEAT2 + i] = s.x;
+            sWarpTM[1 * HR_FEAT2 + i] = s.y;
+            sWarpTM[2 * HR_FEAT2 + i] = s.z;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (id.x >= _W || id.y >= _H) return;
+
+    float3 h = float3(0, 0, 0);
+    float Ncount = 0.0;
+    if (_hasHistory != 0)
+    {
+        float2 uv = (float2(id.xy) + 0.5) / float2(_W, _H);
+        float2 mv = _Motion.SampleLevel(sampler_linear_clamp, uv, 0).rg;
+        if (_mvFlipY != 0) mv.y = -mv.y;
+        float2 uvPrev = uv - _mvScale * mv;
+        float4 hist4 = _History.SampleLevel(sampler_linear_clamp, uvPrev, 0);
+        h = hist4.rgb;
+        [branch] if (_historyBicubic != 0u) h = max(SampleHistoryCatmullRom(uvPrev), 0.0);
+        bool offscreen = (uvPrev.x < 0.0 || uvPrev.x > 1.0 || uvPrev.y < 0.0 || uvPrev.y > 1.0);
+
+        float3 m1 = 0.0, sd = 0.0;
+        if (needStats)
+        {
+            float3 m2 = 0.0;
+            [unroll] for (uint ky = 0; ky < 3; ++ky)
+                [unroll] for (uint kx = 0; kx < 3; ++kx)
+                {
+                    uint t = (gtid.y + ky) * HR_FEAT + gtid.x + kx;
+                    float3 s = float3(sWarpTM[t], sWarpTM[HR_FEAT2 + t], sWarpTM[2 * HR_FEAT2 + t]);
+                    m1 += s; m2 += s * s;
+                }
+            m1 /= 9.0; m2 /= 9.0;
+            sd = sqrt(max(m2 - m1 * m1, 0.0));
+        }
+
+        if (_taaMode == 2u || _taaMode == 3u)
+        {
+            float reject = 1.0;
+            if (!offscreen)
+            {
+                float3 ext  = _rejectGamma * sd + max(_rejectFloor, 1e-4);
+                float3 over = max(abs(h - m1) - ext, 0.0) / ext;
+                reject = saturate(max(over.x, max(over.y, over.z)));
+            }
+            Ncount = (_taaMode == 2u) ? min((1.0 - reject) * (hist4.a + 1.0), _Nmax)
+                                      : (1.0 - reject) * hist4.a;
+        }
+
+        if (_historyClamp > 0.0)
+        {
+            float g = _historyClamp;
+            if (_historyClampMoving > 0.0)
+            {
+                float mpx = length(_mvScale * mv * float2(_W, _H));
+                g = lerp(_historyClamp, _historyClampMoving, saturate(mpx / max(_clampMotionPx, 1e-3)));
+            }
+            h = clamp(h, m1 - g * sd, m1 + g * sd);
+        }
+    }
+    // Plane 3 (unused blur channel) is not written.
+    _Out[planar(_histBase + 0, id.x, id.y)] = h.r;
+    _Out[planar(_histBase + 1, id.x, id.y)] = h.g;
+    _Out[planar(_histBase + 2, id.x, id.y)] = h.b;
+    _Out[planar(_histBase + 4, id.x, id.y)] = Ncount;
+}
+
+// ---- U-Net, 8 output channels per thread ------------------------------------
+// 16×16 pixels per group. The input tile (+1px border) is loaded once into threadgroup
+// memory as half, then each thread computes all 8 output channels with float accumulators.
+// Pooling and the nearest up-sample + skip add are folded into the conv kernels.
+
+#define UNET_C 8
+
+groupshared half  sConvIn[UNET_C * HR_FEAT2];
+groupshared float sPool[UNET_C * HR_NT];
+
+float FetchPlain(uint c, int x, int y) { return _CIn[(c * _H + uint(y)) * _W + uint(x)]; }
+
+float FetchUpSkip(uint c, int x, int y)
+{
+    uint sx = min(uint(x) / 2u, _inW - 1u), sy = min(uint(y) / 2u, _inH - 1u);
+    return _CIn[(c * _inH + sy) * _inW + sx] + _CSkip[(c * _H + uint(y)) * _W + uint(x)];
+}
+
+void LoadConvTile(uint3 grp, uint lane, bool upSkip)
+{
+    int baseX = int(grp.x) * HR_TILE - 1, baseY = int(grp.y) * HR_TILE - 1;
+    for (uint i = lane; i < uint(HR_FEAT2); i += HR_NT)
+    {
+        int x = clampi(baseX + int(i % HR_FEAT), 0, int(_W) - 1);
+        int y = clampi(baseY + int(i / HR_FEAT), 0, int(_H) - 1);
+        [unroll] for (uint c = 0; c < UNET_C; ++c)
+            sConvIn[c * HR_FEAT2 + i] = (half)(upSkip ? FetchUpSkip(c, x, y) : FetchPlain(c, x, y));
+    }
+    GroupMemoryBarrierWithGroupSync();
+}
+
+// 8 output channels as two float4 accumulators.
+struct Acc8 { float4 lo, hi; };
+
+// The input-channel loop is not unrolled to keep register use down; taps and outputs are.
+Acc8 ConvFromTile(uint2 gtid, uint inC)
+{
+    Acc8 a;
+    a.lo = _convW[inC * 18 + 0];
+    a.hi = _convW[inC * 18 + 1];
+    [loop] for (uint ic = 0; ic < inC; ++ic)
+        [unroll] for (uint k = 0; k < 9; ++k)
+        {
+            float v = sConvIn[ic * HR_FEAT2 + (gtid.y + k / 3) * HR_FEAT + gtid.x + k % 3];
+            uint w = (ic * 9 + k) * 2;
+            a.lo += _convW[w] * v;
+            a.hi += _convW[w + 1] * v;
+        }
+    a.lo = max(a.lo, 0.0);
+    a.hi = max(a.hi, 0.0);
+    return a;
+}
+
+float Acc8Get(Acc8 a, uint oc) { return oc < 4 ? a.lo[oc] : a.hi[oc - 4]; }
+
+void StoreConv(uint2 p, Acc8 a)
+{
+    if (p.x >= _W || p.y >= _H) return;
+    [unroll] for (uint oc = 0; oc < UNET_C; ++oc) _COut[(oc * _H + p.y) * _W + p.x] = Acc8Get(a, oc);
+}
+
+// 2×2 average of the conv output into _POut (size _W/2 × _H/2). Every thread must call this.
+void StorePooled(uint2 p, uint2 gtid, uint lane, Acc8 a)
+{
+    [unroll] for (uint oc = 0; oc < UNET_C; ++oc) sPool[oc * HR_NT + lane] = Acc8Get(a, oc);
+    GroupMemoryBarrierWithGroupSync();
+    if ((gtid.x & 1u) != 0u || (gtid.y & 1u) != 0u) return;
+    uint pw = _W / 2u, ph = _H / 2u, px = p.x / 2u, py = p.y / 2u;
+    if (px >= pw || py >= ph) return;
+    [unroll] for (uint oc = 0; oc < UNET_C; ++oc)
+    {
+        uint b = oc * HR_NT + lane;
+        _POut[(oc * ph + py) * pw + px] = (sPool[b] + sPool[b + 1] + sPool[b + HR_TILE] + sPool[b + HR_TILE + 1]) * 0.25;
+    }
+}
+
+// First layer: reads the LR frame directly (tonemapped YCoCg + linear depth), conv 4 → 8, then pools.
+[numthreads(HR_TILE, HR_TILE, 1)]
+void UNetEncodeLR(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 grp : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    int baseX = int(grp.x) * HR_TILE - 1, baseY = int(grp.y) * HR_TILE - 1;
+    for (uint i = lane; i < uint(HR_FEAT2); i += HR_NT)
+    {
+        uint2 g = uint2(clampi(baseX + int(i % HR_FEAT), 0, int(_W) - 1), clampi(baseY + int(i / HR_FEAT), 0, int(_H) - 1));
+        float3 c = rgb2ycocgTM(_LRColor[g].rgb);
+        float d = saturate(1.0 / (_ZBufferParams.x * _Depth[g].r + _ZBufferParams.y));
+        sConvIn[0 * HR_FEAT2 + i] = (half)c.x;
+        sConvIn[1 * HR_FEAT2 + i] = (half)c.y;
+        sConvIn[2 * HR_FEAT2 + i] = (half)c.z;
+        sConvIn[3 * HR_FEAT2 + i] = (half)d;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    Acc8 acc = ConvFromTile(gtid.xy, 4);
+    StoreConv(id.xy, acc);
+    StorePooled(id.xy, gtid.xy, lane, acc);
+}
+
+[numthreads(HR_TILE, HR_TILE, 1)]
+void UNetConv8(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 grp : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    LoadConvTile(grp, lane, false);
+    Acc8 acc = ConvFromTile(gtid.xy, UNET_C);
+    StoreConv(id.xy, acc);
+}
+
+[numthreads(HR_TILE, HR_TILE, 1)]
+void UNetConv8Pool(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 grp : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    LoadConvTile(grp, lane, false);
+    Acc8 acc = ConvFromTile(gtid.xy, UNET_C);
+    StoreConv(id.xy, acc);
+    StorePooled(id.xy, gtid.xy, lane, acc);
+}
+
+// Input is nearest-upsampled _CIn (size _inW × _inH) plus the skip connection _CSkip.
+[numthreads(HR_TILE, HR_TILE, 1)]
+void UNetConv8Up(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 grp : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    LoadConvTile(grp, lane, true);
+    Acc8 acc = ConvFromTile(gtid.xy, UNET_C);
+    StoreConv(id.xy, acc);
+}
+
+// ---- Upsample + HR conv + temporal blend ------------------------------------------
+// 16×16 HR pixels per group. Feature and history tiles are half, colour tiles float
+// (clamp statistics); the conv accumulates in float. Weights come from a constant buffer: [input channel][3×3 tap] → float4 (4 outputs).
+
+#define HRF_LR   (HR_TILE / 2 + 4)
+#define HRF_LR2  (HRF_LR * HRF_LR)
 #define HRF_HID  8
 
-groupshared half  sL2f[HRF_LR*HRF_LR*HRF_HID];
-groupshared half  sFeat[HRF_FEAT*HRF_FEAT*HRF_HID];
-groupshared half  sHist[HRF_FEAT*HRF_FEAT*4];
-groupshared half  sDisp[HRF_FEAT*HRF_FEAT];
-groupshared half  sGbuf[HRF_FEAT*HRF_FEAT*5];
+// HR conv input channels: 8 features, 3 history, 2 jitter (folded into _EffBias), 1 displacement, 1 unused, 5 guide.
+#define HRC_HIST  (HRF_HID)
+#define HRC_DISP  (HRF_HID + 5)
+#define HRC_GUIDE (HRF_HID + 7)
 
-[numthreads(HRF_TILE, HRF_TILE, 1)]
-void FusedUpsampleHRConvBlend(uint3 gtid : SV_GroupThreadID, uint3 grp : SV_GroupID, uint lane : SV_GroupIndex)
+cbuffer HRConvWeights { float4 _hrW[180]; };
+
+groupshared half sL2f[HRF_LR2 * HRF_HID];   // LR features under the tile
+groupshared float sLRTM[HRF_LR2 * 3];       // tonemapped LR texels under the tile (splat samples)
+groupshared half sFeat[HR_FEAT2 * HRF_HID]; // upsampled features
+groupshared half sHist[HR_FEAT2 * 3];       // warped history
+groupshared half sDisp[HR_FEAT2];           // current minus history luma
+groupshared float sCurTM[HR_FEAT2 * 3];     // tonemapped LR colour at each HR pixel (clamp statistics)
+groupshared half sGbuf[HR_FEAT2 * 5];       // HR G-buffer guide (guide kernel only)
+
+void FusedHR(uint3 gtid, uint3 grp, uint lane, const bool guide)
 {
-    const int baseHX = int(grp.x) * HRF_TILE, baseHY = int(grp.y) * HRF_TILE;
+    const int baseHX = int(grp.x) * HR_TILE, baseHY = int(grp.y) * HR_TILE;
     const int baseLX = (baseHX / 2) - 2, baseLY = (baseHY / 2) - 2;
-    const uint NT = HRF_TILE * HRF_TILE;
 
-    [loop] for (uint i = lane; i < uint(HRF_LR*HRF_LR); i += NT)
+    for (uint i = lane; i < uint(HRF_LR2); i += HR_NT)
     {
         int lx = int(i % HRF_LR), ly = int(i / HRF_LR);
         int gx = clampi(baseLX + lx, 0, int(_srcW) - 1);
         int gy = clampi(baseLY + ly, 0, int(_srcH) - 1);
         [unroll] for (uint c = 0; c < HRF_HID; ++c)
-            sL2f[(c*HRF_LR + ly)*HRF_LR + lx] = (half)_L2[(c*_srcH + gy)*_srcW + gx];
+            sL2f[c * HRF_LR2 + i] = (half)_L2[(c * _srcH + gy) * _srcW + gx];
+        if (_taaMode == 3u)
+        {
+            float3 t = rgb2ycocgTM(_LRColor[uint2(gx, gy)].rgb);
+            [unroll] for (uint c = 0; c < 3; ++c) sLRTM[c * HRF_LR2 + i] = t[c];
+        }
     }
     GroupMemoryBarrierWithGroupSync();
 
-    [loop] for (uint i = lane; i < uint(HRF_FEAT*HRF_FEAT); i += NT)
+    for (uint i = lane; i < uint(HR_FEAT2); i += HR_NT)
     {
-        int lfx = int(i % HRF_FEAT), lfy = int(i / HRF_FEAT);
+        int lfx = int(i % HR_FEAT), lfy = int(i / HR_FEAT);
         int hx = baseHX - 1 + lfx, hy = baseHY - 1 + lfy;
+
         float sx = (float(hx) + 0.5) * float(_srcW) / float(_W) - 0.5 + _jitX;
         float sy = (float(hy) + 0.5) * float(_srcH) / float(_H) - 0.5 + _jitY;
-
         if (_upsampleBilinear == 1)
         {
             int x0 = (int)floor(sx), y0 = (int)floor(sy);
             half ax = (half)(sx - float(x0)), ay = (half)(sy - float(y0));
-            int lx0 = clampi(x0   - baseLX, 0, HRF_LR-1), lx1 = clampi(x0+1 - baseLX, 0, HRF_LR-1);
-            int ly0 = clampi(y0   - baseLY, 0, HRF_LR-1), ly1 = clampi(y0+1 - baseLY, 0, HRF_LR-1);
+            uint lx0 = clampi(x0 - baseLX, 0, HRF_LR - 1), lx1 = clampi(x0 + 1 - baseLX, 0, HRF_LR - 1);
+            uint ly0 = clampi(y0 - baseLY, 0, HRF_LR - 1), ly1 = clampi(y0 + 1 - baseLY, 0, HRF_LR - 1);
             [unroll] for (uint c = 0; c < HRF_HID; ++c)
             {
-                half v00 = sL2f[(c*HRF_LR + ly0)*HRF_LR + lx0], v10 = sL2f[(c*HRF_LR + ly0)*HRF_LR + lx1];
-                half v01 = sL2f[(c*HRF_LR + ly1)*HRF_LR + lx0], v11 = sL2f[(c*HRF_LR + ly1)*HRF_LR + lx1];
-                sFeat[(c*HRF_FEAT + lfy)*HRF_FEAT + lfx] = lerp(lerp(v00, v10, ax), lerp(v01, v11, ax), ay);
+                uint b = c * HRF_LR2;
+                half v00 = sL2f[b + ly0 * HRF_LR + lx0], v10 = sL2f[b + ly0 * HRF_LR + lx1];
+                half v01 = sL2f[b + ly1 * HRF_LR + lx0], v11 = sL2f[b + ly1 * HRF_LR + lx1];
+                sFeat[c * HR_FEAT2 + i] = lerp(lerp(v00, v10, ax), lerp(v01, v11, ax), ay);
             }
         }
         else
         {
-            int gx = clampi((int)floor(sx + 0.5), 0, int(_srcW) - 1);
-            int gy = clampi((int)floor(sy + 0.5), 0, int(_srcH) - 1);
-            int lxc = clampi(gx - baseLX, 0, HRF_LR-1);
-            int lyc = clampi(gy - baseLY, 0, HRF_LR-1);
+            uint lxc = clampi(clampi((int)floor(sx + 0.5), 0, int(_srcW) - 1) - baseLX, 0, HRF_LR - 1);
+            uint lyc = clampi(clampi((int)floor(sy + 0.5), 0, int(_srcH) - 1) - baseLY, 0, HRF_LR - 1);
             [unroll] for (uint c = 0; c < HRF_HID; ++c)
-                sFeat[(c*HRF_FEAT + lfy)*HRF_FEAT + lfx] = sL2f[(c*HRF_LR + lyc)*HRF_LR + lxc];
+                sFeat[c * HR_FEAT2 + i] = sL2f[c * HRF_LR2 + lyc * HRF_LR + lxc];
         }
-    }
 
-    [loop] for (uint i = lane; i < uint(HRF_FEAT*HRF_FEAT); i += NT)
-    {
-        int lfx = int(i % HRF_FEAT), lfy = int(i / HRF_FEAT);
-        int hxc = clampi(baseHX - 1 + lfx, 0, int(_W) - 1);
-        int hyc = clampi(baseHY - 1 + lfy, 0, int(_H) - 1);
-        float3 Hh;
-        [unroll] for (uint c = 0; c < 4; ++c)
+        int hxc = clampi(hx, 0, int(_W) - 1), hyc = clampi(hy, 0, int(_H) - 1);
+        float3 Hh = float3(_Hist3[(0 * _H + hyc) * _W + hxc],
+                           _Hist3[(1 * _H + hyc) * _W + hxc],
+                           _Hist3[(2 * _H + hyc) * _W + hxc]);
+        bool zeroHist = _dbgZeroInput == 1u;
+        [unroll] for (uint c = 0; c < 3; ++c) sHist[c * HR_FEAT2 + i] = zeroHist ? (half)0 : (half)Hh[c];
+
+        float3 cur = LRAtHR(hxc, hyc);
+        [unroll] for (uint c = 0; c < 3; ++c) sCurTM[c * HR_FEAT2 + i] = cur[c];
+        sDisp[i] = (_dbgZeroInput == 3u) ? (half)0 : (half)(cur.x - Hh.x);
+
+        if (guide)
         {
-            float v = _Hist3[(c*_H + hyc)*_W + hxc];
-            if (c < 3u) Hh[c] = v;
-            float vs = v;
-            if (_dbgZeroInput == 1u && c < 3u) vs = 0.0;
-            if (_dbgZeroInput == 2u && c == 3u) vs = 0.0;
-            sHist[(c*HRF_FEAT + lfy)*HRF_FEAT + lfx] = (half)vs;
+            uint2 hp = uint2(hxc, hyc);
+            float3 n = _HRNormal[hp].rgb * 2.0 - 1.0;
+            sGbuf[0 * HR_FEAT2 + i] = (half)n.r;
+            sGbuf[1 * HR_FEAT2 + i] = (half)n.g;
+            sGbuf[2 * HR_FEAT2 + i] = (half)n.b;
+            sGbuf[3 * HR_FEAT2 + i] = (half)rgb2ycocgTM(_HRAlbedo[hp].rgb).x;
+            sGbuf[4 * HR_FEAT2 + i] = (half)_HRDepth[hp].r;
         }
-        float2 duv = (float2(hxc, hyc) + 0.5) / float2(_W, _H)
-                   + float2(_jitX / float(_srcW), _jitY / float(_srcH));
-        float curY = rgb2ycocgTM(_LRColor.SampleLevel(sampler_linear_clamp, duv, 0).rgb).x;
-        float disp = curY - Hh.x;
-        if (_dbgZeroInput == 3u) disp = 0.0;
-        sDisp[lfy*HRF_FEAT + lfx] = (half)disp;
-    }
-
-    if (_hrGuide != 0u)
-    {
-    [loop] for (uint i = lane; i < uint(HRF_FEAT*HRF_FEAT); i += NT)
-    {
-        int lfx = int(i % HRF_FEAT), lfy = int(i / HRF_FEAT);
-        int hxc = clampi(baseHX - 1 + lfx, 0, int(_W) - 1);
-        int hyc = clampi(baseHY - 1 + lfy, 0, int(_H) - 1);
-        uint2 hp = uint2(hxc, hyc);
-        float3 n  = _HRNormal[hp].rgb * 2.0 - 1.0;
-        float  aY = rgb2ycocgTM(_HRAlbedo[hp].rgb).x;
-        float  d  = _HRDepth[hp].r;
-        sGbuf[(0*HRF_FEAT + lfy)*HRF_FEAT + lfx] = (half)n.r;
-        sGbuf[(1*HRF_FEAT + lfy)*HRF_FEAT + lfx] = (half)n.g;
-        sGbuf[(2*HRF_FEAT + lfy)*HRF_FEAT + lfx] = (half)n.b;
-        sGbuf[(3*HRF_FEAT + lfy)*HRF_FEAT + lfx] = (half)aY;
-        sGbuf[(4*HRF_FEAT + lfy)*HRF_FEAT + lfx] = (half)d;
-    }
     }
     GroupMemoryBarrierWithGroupSync();
 
     uint ox = gtid.x, oy = gtid.y;
     uint gx = uint(baseHX) + ox, gy = uint(baseHY) + oy;
     if (gx >= _W || gy >= _H) return;
-    const uint HB = HRF_HID;
-    const uint DB = HRF_HID + 5u;
-    const uint RB = HRF_HID + 6u;
-    const uint GB = HRF_HID + 7u;
-#if defined(UNITY_DEVICE_SUPPORTS_NATIVE_16BIT)
-    #define ACC_T   half4
-    #define WGT0(i) _WeightsHRh[i]
-    #define ACVT(a) (a)
-#else
-    #define ACC_T   float4
-    #define WGT0(i) _WeightsHR[i]
-    #define ACVT(a) (float(a))
-#endif
-    ACC_T acc0 = (ACC_T)_EffBias;
-    #define HR_TAP(WIC, ACT) { uint _w=(WIC)*9u+ky*3u+kx; acc0+=WGT0(_w)*(ACC_T)ACVT(ACT); }
-    for (uint ky = 0; ky < 3; ++ky)
-        for (uint kx = 0; kx < 3; ++kx)
+
+    float4 acc = _EffBias;
+    [loop] for (uint ky = 0; ky < 3; ++ky)
+        [unroll] for (uint kx = 0; kx < 3; ++kx)
         {
-            [unroll] for (uint ic = 0; ic < HRF_HID; ++ic)
-                HR_TAP(ic,        sFeat [(ic*HRF_FEAT + (oy+ky))*HRF_FEAT + (ox+kx)]);
-            [unroll] for (uint hc = 0; hc < 3u; ++hc)
-                HR_TAP(HB+hc,     sHist [(hc*HRF_FEAT + (oy+ky))*HRF_FEAT + (ox+kx)]);
-            HR_TAP(DB,            sDisp [(oy+ky)*HRF_FEAT + (ox+kx)]);
-            HR_TAP(RB,            sHist [(3*HRF_FEAT + (oy+ky))*HRF_FEAT + (ox+kx)]);
-            if (_hrGuide != 0u)
+            uint k = ky * 3 + kx, t = (oy + ky) * HR_FEAT + (ox + kx);
+            [unroll] for (uint c = 0; c < HRF_HID; ++c) acc += _hrW[c * 9 + k] * (float)sFeat[c * HR_FEAT2 + t];
+            [unroll] for (uint c = 0; c < 3; ++c)       acc += _hrW[(HRC_HIST + c) * 9 + k] * (float)sHist[c * HR_FEAT2 + t];
+            acc += _hrW[HRC_DISP * 9 + k] * (float)sDisp[t];
+            if (guide)
             {
-                [unroll] for (uint gc = 0; gc < 5u; ++gc)
-                    HR_TAP(GB+gc, sGbuf [(gc*HRF_FEAT + (oy+ky))*HRF_FEAT + (ox+kx)]);
+                [unroll] for (uint c = 0; c < 5; ++c) acc += _hrW[(HRC_GUIDE + c) * 9 + k] * (float)sGbuf[c * HR_FEAT2 + t];
             }
         }
-    #undef HR_TAP
-    #undef ACC_T
-    #undef WGT0
-    #undef ACVT
-    float4 acc = (float4)acc0;
 
     float Ncount = _Hist3[(4u * _H + gy) * _W + gx];
     float aPre = acc.w;
@@ -432,9 +556,22 @@ void FusedUpsampleHRConvBlend(uint3 gtid : SV_GroupThreadID, uint3 grp : SV_Grou
     else if (_taaMode == 2u) al = (_hasHistory != 0) ? (Ncount / (Ncount + 1.0)) : 0.0;
 
     float3 Rycc = float3(clamp(acc.x, 0.0, 1.0), acc.y, acc.z);
-    if (_rClampGamma > 0.0) { Rycc = clampToLR(Rycc, (float2(gx, gy) + 0.5) / float2(_W, _H), _rClampGamma); Rycc.x = clamp(Rycc.x, 0.0, 1.0); }
-    if (_chromaClampGamma > 0.0) { float3 cl = clampToLR(Rycc, (float2(gx, gy) + 0.5) / float2(_W, _H), _chromaClampGamma); Rycc.y = cl.y; Rycc.z = cl.z; }
-    float3 R = max(ycocgTM2rgb(Rycc), 0.0);
+    if (_rClampGamma > 0.0 || _chromaClampGamma > 0.0)
+    {
+        // Mean and standard deviation of the 3×3 LR neighbourhood, read from the shared tile.
+        float3 m1 = 0.0, m2 = 0.0;
+        [unroll] for (uint ky = 0; ky < 3; ++ky)
+            [unroll] for (uint kx = 0; kx < 3; ++kx)
+            {
+                uint t = (oy + ky) * HR_FEAT + (ox + kx);
+                float3 s = float3(sCurTM[t], sCurTM[HR_FEAT2 + t], sCurTM[2 * HR_FEAT2 + t]);
+                m1 += s; m2 += s * s;
+            }
+        m1 /= 9.0; m2 /= 9.0;
+        float3 sd = sqrt(max(m2 - m1 * m1, 0.0));
+        if (_rClampGamma > 0.0) { Rycc = clamp(Rycc, m1 - _rClampGamma * sd, m1 + _rClampGamma * sd); Rycc.x = clamp(Rycc.x, 0.0, 1.0); }
+        if (_chromaClampGamma > 0.0) Rycc.yz = clamp(Rycc.yz, m1.yz - _chromaClampGamma * sd.yz, m1.yz + _chromaClampGamma * sd.yz);
+    }
 
     float3 Hycc = float3(_Hist3[(0*_H + gy)*_W + gx],
                          _Hist3[(1*_H + gy)*_W + gx],
@@ -447,15 +584,24 @@ void FusedUpsampleHRConvBlend(uint3 gtid : SV_GroupThreadID, uint3 grp : SV_Grou
         int i0 = int(floor((cx - 1.0 + 2.0 * _jitX) * 0.5));
         int j0 = int(floor((cy - 1.0 + 2.0 * _jitY) * 0.5));
         float inv2s2 = 1.0 / (2.0 * _splatSigma * _splatSigma);
+        // The Gaussian is separable: 4 x-weights and 4 y-weights instead of 16 exp().
+        float wx[4], wy[4];
+        [unroll] for (int k = 0; k < 4; ++k)
+        {
+            float dx = cx - (2.0 * (i0 + k - 1) + 1.0 - 2.0 * _jitX);
+            float dy = cy - (2.0 * (j0 + k - 1) + 1.0 - 2.0 * _jitY);
+            wx[k] = exp(-dx * dx * inv2s2);
+            wy[k] = exp(-dy * dy * inv2s2);
+        }
         float3 S = 0.0; float Wf = 0.0;
         [unroll] for (int dj = -1; dj <= 2; ++dj)
         [unroll] for (int di = -1; di <= 2; ++di)
         {
             int li = i0 + di, lj = j0 + dj;
             if (li < 0 || lj < 0 || li >= int(_srcW) || lj >= int(_srcH)) continue;
-            float2 d = float2(cx - (2.0 * li + 1.0 - 2.0 * _jitX), cy - (2.0 * lj + 1.0 - 2.0 * _jitY));
-            float w = exp(-dot(d, d) * inv2s2);
-            S  += w * rgb2ycocgTM(_LRColor[uint2(li, lj)].rgb);
+            float w = wx[di + 1] * wy[dj + 1];
+            uint t = uint(clampi(lj - baseLY, 0, HRF_LR - 1)) * HRF_LR + uint(clampi(li - baseLX, 0, HRF_LR - 1));
+            S  += w * float3(sLRTM[t], sLRTM[HRF_LR2 + t], sLRTM[2*HRF_LR2 + t]);
             Wf += w;
         }
         float Wh = (_hasHistory != 0) ? Ncount : 0.0;
@@ -477,7 +623,7 @@ void FusedUpsampleHRConvBlend(uint3 gtid : SV_GroupThreadID, uint3 grp : SV_Grou
     _OutTex[uint2(gx, gy)] = float4(oYcc, histA);
     float3 p = o; if (_doTonemap != 0) p = p / (1.0 + p);
     float2 _duv = (float2(gx, gy) + 0.5) / float2(_W, _H);
-    if (_debugView == 1u) p = R;
+    if (_debugView == 1u) p = max(ycocgTM2rgb(Rycc), 0.0);
     else if (_debugView == 2u) p = max(ycocgTM2rgb(Hycc), 0.0);
     else if (_debugView == 3u) p = _LRColor.SampleLevel(sampler_linear_clamp,
                  _duv + float2(_jitX / float(_srcW), _jitY / float(_srcH)), 0).rgb;
@@ -489,6 +635,19 @@ void FusedUpsampleHRConvBlend(uint3 gtid : SV_GroupThreadID, uint3 grp : SV_Grou
                                  p = saturate(1.0 / (_ZBufferParams.x * rz + _ZBufferParams.y)).xxx; }
     else if (_debugView == 8u) p = _LRGBuffer0[min(uint2(_duv * float2(_srcW, _srcH)), uint2(_srcW - 1, _srcH - 1))].rgb;
     _PresentTex[uint2(gx, gy)] = float4(p, 1.0);
+}
+
+
+[numthreads(HR_TILE, HR_TILE, 1)]
+void FusedUpsampleHRConvBlend(uint3 gtid : SV_GroupThreadID, uint3 grp : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    FusedHR(gtid, grp, lane, false);
+}
+
+[numthreads(HR_TILE, HR_TILE, 1)]
+void FusedUpsampleHRConvBlendGuide(uint3 gtid : SV_GroupThreadID, uint3 grp : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    FusedHR(gtid, grp, lane, true);
 }
 
 [numthreads(GX, GY, 1)]
