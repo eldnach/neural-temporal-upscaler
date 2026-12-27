@@ -7,12 +7,15 @@ Neural temporal upscaler for Unity, integrated using the SRP upscaler framework 
 
 The model extracts latent features from color and depth using a low-res U-Net. The features are upscaled with jitter-aware bilinear sampling and passed through a high-res convolutional layer. The network's reconstruction and the raw jittered samples are accumulated over time.
 
-![Animated cat: native vs STP vs neural](Documentation~/images/cats_native_stp_neural.gif)
-<p align="center"><em>Temporal stability: Native (1080p) vs STP &amp; Neural (540p → 1080p)</em></p>
-
 This network outputs a temporally stable image, avoiding the ghosting and smearing artifacts common with temporal anti-aliasing upscalers like Unity's STP:
 
+
+![Animated cat: native vs STP vs neural](Documentation~/images/cat_headturn_stp_vs_neural.gif)
+<p align="center"><em>Temporal stability: Native (1080p) vs STP &amp; Neural (540p → 1080p)</em></p>
+
 ![Cat and lucky cat: native vs STP vs neural](Documentation~/images/cats_native_stp_neural.png)
+
+Shimmering artifacts are also reduced compared to STP:
 
 ![Shimmering: native vs STP vs neural](Documentation~/images/shimmer_stp_vs_neural.gif)
 
