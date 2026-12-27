@@ -5,16 +5,16 @@ Neural temporal upscaler for Unity, integrated through the `IUpscaler` interface
 ![Bilinear vs neural upscaling, full view and zoom](Documentation~/images/cat_bilinear_vs_neural.png)
 <p align="center"><em>Bilinear vs Neural (540p upscaled to 1080p)</em></p>
 
-The model extracts latent features from color and depth using a low-res U-Net. The features are upscaled with jitter-aware bilinear sampling and passed through a high-res convolutional layer. The network's reconstruction and the raw jittered samples are accumulated over time.
+The model extracts latent features from color and depth using a low-res U-Net. The features are upscaled with jitter-aware bilinear sampling and passed through a high-res convolutional layer.
 
-This upscaler outputs a temporally stable image. Minimizing the ghosting, smearing and shimmering artifacts common with temporal anti-aliasing upscalers like Unity's STP:
+The network's reconstruction and the raw jittered samples are accumulated over time. The model output is a full-res reconstruction of the current frame, helping the accumulator fill the gaps during history resets. This gives a temporally stable image, minimizing the ghosting and smearing artifacts common with temporal upscalers like STP:
 
-![Cat and lucky cat: native vs STP vs neural](Documentation~/images/cats_native_stp_neural.png)
+![Cat and lucky cat: STP vs neural](Documentation~/images/cats_stp_neural.png)
 <p align="center"><em>Temporal stability: Native (1080p) vs STP &amp; Neural (540p → 1080p)</em></p>
 
-![Animated cat: native vs STP vs neural](Documentation~/images/cats_native_stp_neural.gif)
-
 ![Animated cat: native vs STP vs neural](Documentation~/images/cat_headturn_stp_vs_neural.gif)
+
+![Cat eye close-up during the head turn: STP vs neural](Documentation~/images/cat_headturn_eye_stp_vs_neural_slow.gif)
 
 The temporal accumulator has two blend modes: Average and Gaussian. See [Setup](#setup) for more info. 
 
