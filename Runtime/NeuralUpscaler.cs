@@ -104,6 +104,8 @@ namespace NeuralUpscaling.Inference
         // Specialised fused HR kernels (16×16 HR pixels per group, history reprojection included);
         // -1 if the compute shader has none.
         int _kernelHRFast = -1, _kernelHRFastSplat = -1;
+        int _kernelHRPoint = -1, _kernelHRPointSplat = -1;   // 1×1 HR conv
+        bool _hrIsPointwise;                                  // the model's HR conv is 1×1 (off-centre taps all zero)
         const int FastHRTileWidth = 16, FastHRTileHeight = 16;
         ComputeBuffer _hrWeights;
         RTHandle _historyA, _historyB;
@@ -136,6 +138,11 @@ namespace NeuralUpscaling.Inference
                 {
                     _kernelHRFast      = _options.compute.FindKernel("FusedHRFastWarpWide");
                     _kernelHRFastSplat = _options.compute.FindKernel("FusedHRFastSplatWarpWide");
+                }
+                if (_options.compute.HasKernel("FusedHRPoint"))
+                {
+                    _kernelHRPoint      = _options.compute.FindKernel("FusedHRPoint");
+                    _kernelHRPointSplat = _options.compute.FindKernel("FusedHRPointSplat");
                 }
                 _kernelEncodeLR   = _options.compute.FindKernel("UNetEncodeLR");
                 _kernelConv8      = _options.compute.FindKernel("UNetConv8");
@@ -195,6 +202,11 @@ namespace NeuralUpscaling.Inference
                 }
                 _hrJitterWeightX[oc] = sx; _hrJitterWeightY[oc] = sy;
             }
+
+            // A model trained with a 1×1 HR conv stores it as a 3×3 with only the centre tap set.
+            _hrIsPointwise = true;
+            for (int i = 0; i < HROutputs * _hrInputs * 9 && _hrIsPointwise; i++)
+                if (i % 9 != 4 && f[_hrWeightOffset + i] != 0f) _hrIsPointwise = false;
 
             int hrTaps = _hrInputs * 9;
             int w9 = _hrInputs * 9;
@@ -448,6 +460,8 @@ namespace NeuralUpscaling.Inference
                        && !_options.splatLearnedWeight && !_options.historyBicubic;
             bool splatMode = _taaModeInt == (int)NeuralUpscalerOptions.TaaMode.Splat;
             if (useFastHR) hrKernel = splatMode ? _kernelHRFastSplat : _kernelHRFast;
+            if (useFastHR && _hrIsPointwise && _kernelHRPoint >= 0)
+                hrKernel = splatMode ? _kernelHRPointSplat : _kernelHRPoint;
             int hrKernelGroupsX = useFastHR ? (_outWidth + FastHRTileWidth - 1) / FastHRTileWidth : hrGroupsX;
             int hrKernelGroupsY = useFastHR ? (_outHeight + FastHRTileHeight - 1) / FastHRTileHeight : hrGroupsY;
             cmd.SetComputeIntParam(cs, "_lrWidth", _lrWidth); cmd.SetComputeIntParam(cs, "_lrHeight", _lrHeight);

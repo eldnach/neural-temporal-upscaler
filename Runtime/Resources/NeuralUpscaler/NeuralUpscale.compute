@@ -17,8 +17,10 @@
 // │ 5   │ UNetConv8Up              │ LR 960×540 │ nearest-upsample(dec1) + enc0 → conv3×3 8→8 + ReLU →         │
 // │     │                          │            │ _LRFeatures (8 LR feature planes)                            │
 // ├─────┼──────────────────────────┼────────────┼──────────────────────────────────────────────────────────────┤
-// │ 6   │ FusedHRFastWarpWide /    │ HR         │ reproject history + upsample features + HR conv + temporal   │
-// │     │ FusedHRFastSplatWarpWide │ 1920×1080  │ blend + present, one kernel (Splat = taaMode 3)              │
+// │ 6   │ FusedHRPoint /           │ HR         │ reproject history + upsample features + HR conv 1×1 +        │
+// │     │ FusedHRPointSplat        │ 1920×1080  │ temporal blend + present, one kernel (Splat = taaMode 3)     │
+// │     │ (3×3 models:             │            │ models with a 3×3 HR conv use FusedHRFastWarpWide /          │
+// │     │  FusedHRFast…WarpWide)   │            │ FusedHRFastSplatWarpWide instead                             │
 // ├─────┼──────────────────────────┼────────────┼──────────────────────────────────────────────────────────────┤
 // │     │ fallback: WarpHistoryHR  │ HR         │ only for debug views, HR-guide G-buffer mode,                │
 // │     │ → FusedUpsampleHRConv-   │            │ rClampGamma > 0, the zero-input probe, non-bilinear upsample │
@@ -38,6 +40,8 @@
 #pragma kernel FusedUpsampleHRConvBlendGuide
 #pragma kernel FusedHRFastWarpWide
 #pragma kernel FusedHRFastSplatWarpWide
+#pragma kernel FusedHRPoint
+#pragma kernel FusedHRPointSplat
 #pragma kernel SharpenPresent
 #pragma kernel UNetEncodeLR
 #pragma kernel UNetConv8
@@ -965,6 +969,152 @@ void FusedHRFastWarpWide(uint lane : SV_GroupIndex, uint3 grp : SV_GroupID)
 void FusedHRFastSplatWarpWide(uint lane : SV_GroupIndex, uint3 grp : SV_GroupID)
 {
     FusedHRFastImpl(lane, grp, true);
+}
+
+// ---- 1×1 HR conv kernels -------------------------------------------------------------
+// For models trained with a 1×1 HR conv (only the centre tap of the stored 3×3 is non-zero).
+// One thread per output pixel: no conv border, so features and history stay in registers and the
+// warp runs once per output pixel. The colour statistics tile needs only a 1-px border (18×18),
+// stored with the 20-wide stride FastWarp reads.
+void FusedHRPointImpl(uint lane, uint3 grp, const bool splat)
+{
+    const int baseHX = int(grp.x) * FAST_TILE_W, baseHY = int(grp.y) * FAST_TILE_H;
+    const int baseLX = (baseHX / 2) - 2, baseLY = (baseHY / 2) - 2;
+    const int baseEX = baseHX - 1, baseEY = baseHY - 1;
+    const uint srcPlane = _lrWidth * _lrHeight;
+
+    // Stage A: LR texels (12×12), then LR colour at HR pixels of the tile + 1-px border (18×18).
+    for (uint j = lane; j < uint(FAST_LR_PIXELS + FAST_CONV_PIXELS); j += HR_THREADS)
+    {
+        if (j < uint(FAST_LR_PIXELS))
+        {
+            uint i = j;
+            int gx = ClampInt(baseLX + int(i % FAST_LR_W), 0, int(_lrWidth) - 1);
+            int gy = ClampInt(baseLY + int(i / FAST_LR_W), 0, int(_lrHeight) - 1);
+            uint s = uint(gy) * _lrWidth + uint(gx);
+            [unroll] for (uint c = 0; c < FEATURE_CHANNELS; ++c)
+                sFastLRFeatures[c * FAST_LR_PIXELS + i] = (half)_LRFeatures[s + c * srcPlane];
+            if (splat)
+            {
+                float3 t = RgbToTonemappedYCoCg(_LRColor[uint2(gx, gy)].rgb);
+                [unroll] for (uint c = 0; c < 3; ++c) sFastLRTonemapped[c * FAST_LR_PIXELS + i] = t[c];
+            }
+        }
+        else
+        {
+            uint i = j - uint(FAST_LR_PIXELS);
+            uint tx = i % FAST_CONV_W, ty = i / FAST_CONV_W;
+            int hx = ClampInt(baseEX + int(tx), 0, int(_passWidth) - 1);
+            int hy = ClampInt(baseEY + int(ty), 0, int(_passHeight) - 1);
+            float3 s = SampleLRAtHRPixel(hx, hy);
+            uint t = ty * FAST_STATS_W + tx;
+            [unroll] for (uint c = 0; c < 3; ++c) sFastStatsTonemapped[c * FAST_STATS_PIXELS + t] = s[c];
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint ox = lane % FAST_TILE_W, oy = lane / FAST_TILE_W;
+    uint gx = uint(baseHX) + ox, gy = uint(baseHY) + oy;
+    if (gx >= _passWidth || gy >= _passHeight) return;
+
+    // Bilinear feature upsample at this pixel.
+    float sx = (float(gx) + 0.5) * float(_lrWidth) / float(_passWidth) - 0.5 + _jitterX;
+    float sy = (float(gy) + 0.5) * float(_lrHeight) / float(_passHeight) - 0.5 + _jitterY;
+    int x0 = (int)floor(sx), y0 = (int)floor(sy);
+    half ax = (half)(sx - float(x0)), ay = (half)(sy - float(y0));
+    uint lx0 = ClampInt(x0 - baseLX, 0, FAST_LR_W - 1), lx1 = ClampInt(x0 + 1 - baseLX, 0, FAST_LR_W - 1);
+    uint ly0 = uint(ClampInt(y0 - baseLY, 0, FAST_LR_H - 1)) * FAST_LR_W, ly1 = uint(ClampInt(y0 + 1 - baseLY, 0, FAST_LR_H - 1)) * FAST_LR_W;
+
+    float4 warpResult = FastWarp(int(gx), int(gy), baseEX, baseEY, splat);
+    float3 historyYcc = warpResult.xyz;
+    float historyCount = warpResult.w;
+    uint own = (oy + 1) * FAST_STATS_W + (ox + 1);
+    float curY = sFastStatsTonemapped[own];
+
+    // 1×1 conv: centre tap (k = 4) of each input channel.
+    ConvVec4 sum = 0;
+    [unroll] for (uint c = 0; c < FEATURE_CHANNELS; ++c)
+    {
+        uint b = c * FAST_LR_PIXELS;
+        half v00 = sFastLRFeatures[b + ly0 + lx0], v10 = sFastLRFeatures[b + ly0 + lx1];
+        half v01 = sFastLRFeatures[b + ly1 + lx0], v11 = sFastLRFeatures[b + ly1 + lx1];
+        half f = lerp(lerp(v00, v10, ax), lerp(v01, v11, ax), ay);
+        sum += (ConvVec4)_hrWeights[c * 9 + 4] * (ConvScalar)f;
+    }
+    [unroll] for (uint c = 0; c < 3; ++c) sum += (ConvVec4)_hrWeights[(HR_IN_HISTORY + c) * 9 + 4] * (ConvScalar)historyYcc[c];
+    sum += (ConvVec4)_hrWeights[HR_IN_DISPLACEMENT * 9 + 4] * (ConvScalar)(curY - historyYcc.x);
+    float4 acc = _HRBiasWithJitter + (float4)sum;
+    float alphaLogit = acc.w;
+
+    float3 networkYcc = float3(clamp(acc.x, 0.0, 1.0), acc.y, acc.z);
+    if (_chromaClampGamma > 0.0)
+    {
+        float2 m1 = 0.0, m2 = 0.0;
+        [unroll] for (uint ky = 0; ky < 3; ++ky)
+            [unroll] for (uint kx = 0; kx < 3; ++kx)
+            {
+                uint t = (oy + ky) * FAST_STATS_W + (ox + kx);
+                float2 s = float2(sFastStatsTonemapped[FAST_STATS_PIXELS + t], sFastStatsTonemapped[2 * FAST_STATS_PIXELS + t]);
+                m1 += s; m2 += s * s;
+            }
+        m1 /= 9.0; m2 /= 9.0;
+        float2 sd = sqrt(max(m2 - m1 * m1, 0.0));
+        networkYcc.yz = clamp(networkYcc.yz, m1 - _chromaClampGamma * sd, m1 + _chromaClampGamma * sd);
+    }
+
+    float3 outYcc;
+    float outCount;
+    if (splat)
+    {
+        float cx = float(gx) + 0.5, cy = float(gy) + 0.5;
+        int i0 = int(floor((cx - 1.0 + 2.0 * _jitterX) * 0.5));
+        int j0 = int(floor((cy - 1.0 + 2.0 * _jitterY) * 0.5));
+        float invTwoSigmaSq = 1.0 / (2.0 * _splatSigma * _splatSigma);
+        const float4 kOff = float4(-1.0, 0.0, 1.0, 2.0);
+        float4 dx = cx - (2.0 * (float(i0) + kOff) + 1.0 - 2.0 * _jitterX);
+        float4 dy = cy - (2.0 * (float(j0) + kOff) + 1.0 - 2.0 * _jitterY);
+        int4 li = i0 + int4(-1, 0, 1, 2), lj = j0 + int4(-1, 0, 1, 2);
+        float4 wx = exp(-dx * dx * invTwoSigmaSq) * float4(li >= 0) * float4(li < int(_lrWidth));
+        float4 wy = exp(-dy * dy * invTwoSigmaSq) * float4(lj >= 0) * float4(lj < int(_lrHeight));
+        uint4 colT = uint4(clamp(li - baseLX, 0, FAST_LR_W - 1));
+        uint4 rowT = uint4(clamp(lj - baseLY, 0, FAST_LR_H - 1)) * FAST_LR_W;
+        float3 splatSum = 0.0; float splatWeightSum = 0.0;
+        FAST_SPLAT_ROW(rowT.x, wy.x)
+        FAST_SPLAT_ROW(rowT.y, wy.y)
+        FAST_SPLAT_ROW(rowT.z, wy.z)
+        FAST_SPLAT_ROW(rowT.w, wy.w)
+        float totalWeight = historyCount + splatWeightSum + _splatNetworkWeight;
+        outYcc = (historyCount * historyYcc + splatSum + _splatNetworkWeight * networkYcc) / max(totalWeight, 1e-5);
+        outYcc.x = clamp(outYcc.x, 0.0, 1.0);
+        outCount = min(totalWeight, _splatMaxWeight);
+    }
+    else
+    {
+        float alpha = _alphaMax / (1.0 + exp(-alphaLogit));
+        if (_hasHistory == 0) alpha = 0.0;
+        if (_taaMode == 1u)      alpha = (_hasHistory != 0) ? _globalBlendAlpha : 0.0;
+        else if (_taaMode == 2u) alpha = (_hasHistory != 0) ? (historyCount / (historyCount + 1.0)) : 0.0;
+        outYcc = float3(clamp(alpha * historyYcc.x + (1.0 - alpha) * networkYcc.x, 0.0, 1.0),
+                        alpha * historyYcc.yz + (1.0 - alpha) * networkYcc.yz);
+        outCount = (_taaMode == 2u) ? historyCount : 1.0;
+    }
+
+    _HistoryOut[uint2(gx, gy)] = float4(outYcc, outCount);
+    float3 p = max(TonemappedYCoCgToRgb(outYcc), 0.0);
+    if (_tonemapPresent != 0) p = p / (1.0 + p);
+    _PresentTex[uint2(gx, gy)] = float4(p, 1.0);
+}
+
+[numthreads(HR_TILE, HR_TILE, 1)]
+void FusedHRPoint(uint lane : SV_GroupIndex, uint3 grp : SV_GroupID)
+{
+    FusedHRPointImpl(lane, grp, false);
+}
+
+[numthreads(HR_TILE, HR_TILE, 1)]
+void FusedHRPointSplat(uint lane : SV_GroupIndex, uint3 grp : SV_GroupID)
+{
+    FusedHRPointImpl(lane, grp, true);
 }
 
 [numthreads(GX, GY, 1)]

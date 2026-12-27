@@ -1,6 +1,6 @@
 # Neural Upscaler (URP)
 
-Neural temporal upscaler for Unity, integrated using the SRP upscaler framework (`IUpscaler`).
+Neural temporal upscaler for Unity, integrated using the SRP upscaler framework (`IUpscaler`). 
 
 ![Bilinear vs neural upscaling, full view and zoom](Documentation~/images/cat_bilinear_vs_neural.png)
 <p align="center"><em>Bilinear vs Neural (540p upscaled to 1080p)</em></p>
@@ -16,7 +16,7 @@ This network outputs a temporally stable image, avoiding the ghosting and smeari
 
 ![Shimmering: native vs STP vs neural](Documentation~/images/shimmer_stp_vs_neural.gif)
 
-The temporal accumulator has two blend modes: Average and Gaussian. See [Setup](#setup) for more info.
+The temporal accumulator has two blend modes: Average and Gaussian. See [Setup](#setup) for more info. 
 
 ## Requirements
 
