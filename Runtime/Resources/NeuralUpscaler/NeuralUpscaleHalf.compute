@@ -1,3 +1,34 @@
+// Neural upscaler inference. Per frame (LR = render resolution, HR = output resolution,
+// sizes for a 960×540 → 1920×1080 example):
+//
+// ┌─────┬──────────────────────────┬────────────┬──────────────────────────────────────────────────────────────┐
+// │ #   │ kernel                   │ resolution │ what it does                                                 │
+// ├─────┼──────────────────────────┼────────────┼──────────────────────────────────────────────────────────────┤
+// │ 1   │ UNetEncodeLR             │ LR 960×540 │ input = 4 channels (tonemapped YCoCg + linear depth) →       │
+// │     │                          │            │ conv3×3 4→8 + ReLU → enc0; also a 2×2 average pool → down0   │
+// ├─────┼──────────────────────────┼────────────┼──────────────────────────────────────────────────────────────┤
+// │ 2   │ UNetConv8Pool            │ 480×270    │ conv3×3 8→8 + ReLU → enc1; pool → down1 (240×135)            │
+// ├─────┼──────────────────────────┼────────────┼──────────────────────────────────────────────────────────────┤
+// │ 3   │ UNetConv8                │ 240×135    │ bottleneck conv3×3 8→8 + ReLU                                │
+// ├─────┼──────────────────────────┼────────────┼──────────────────────────────────────────────────────────────┤
+// │ 4   │ UNetConv8Up              │ 480×270    │ nearest-upsample(bottleneck) + enc1 (skip is an add, not a   │
+// │     │                          │            │ concat) → conv3×3 8→8 + ReLU → dec1                          │
+// ├─────┼──────────────────────────┼────────────┼──────────────────────────────────────────────────────────────┤
+// │ 5   │ UNetConv8Up              │ LR 960×540 │ nearest-upsample(dec1) + enc0 → conv3×3 8→8 + ReLU →         │
+// │     │                          │            │ _LRFeatures (8 LR feature planes)                            │
+// ├─────┼──────────────────────────┼────────────┼──────────────────────────────────────────────────────────────┤
+// │ 6   │ FusedHRFastWarpWide /    │ HR         │ reproject history + upsample features + HR conv + temporal   │
+// │     │ FusedHRFastSplatWarpWide │ 1920×1080  │ blend + present, one kernel (Splat = taaMode 3)              │
+// ├─────┼──────────────────────────┼────────────┼──────────────────────────────────────────────────────────────┤
+// │     │ fallback: WarpHistoryHR  │ HR         │ only for debug views, HR-guide G-buffer mode,                │
+// │     │ → FusedUpsampleHRConv-   │            │ rClampGamma > 0, the zero-input probe, non-bilinear upsample │
+// │     │   Blend(Guide)           │            │                                                              │
+// ├─────┼──────────────────────────┼────────────┼──────────────────────────────────────────────────────────────┤
+// │ (7) │ SharpenPresent           │ HR         │ optional: luma unsharp mask with a min/max clamp, only when  │
+// │     │                          │            │ spatial sharpen is enabled                                   │
+// └─────┴──────────────────────────┴────────────┴──────────────────────────────────────────────────────────────┘
+
+
 #pragma kernel UNetLoadInput
 #pragma kernel UNetConv
 #pragma kernel UNetPoolDown

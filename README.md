@@ -53,7 +53,11 @@ For the best image quality and stability it is recommended to re-train the model
 
 The bundled model was pre-trained using a test scene. Re-training it on your own project gives the best image quality and stability.
 
-Start by installing the Neural Training package (`com.unity.ai.training`). Add it to `Packages/manifest.json`.
+Start by installing the Neural Training package (`com.unity.ai.training`). Add it to `Packages/manifest.json`:
+
+```json
+"com.unity.ai.training": "ssh://git@github.cds.internal.unity3d.com/unity/UnityInferenceEngine.git?path=/NeuralRendering/com.unity.ai.training#damian/neural-upscaler"
+```
 
 Open the training window (**Neural Training → Neural Upscaler Trainer**). It walks through four steps: cameras, capture, train and apply.
 
